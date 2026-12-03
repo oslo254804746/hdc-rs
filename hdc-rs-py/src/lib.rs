@@ -1,10 +1,164 @@
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::time::Duration;
+
 use hdc_rs::app::{InstallOptions as RustInstallOptions, UninstallOptions as RustUninstallOptions};
-use hdc_rs::blocking::HdcClient as RustHdcClient;
+use hdc_rs::blocking::{
+    ensure_server_running as rust_ensure_server_running,
+    ensure_server_running_with_timeout as rust_ensure_server_running_with_timeout,
+    HdcClient as RustHdcClient, HdcShellSession as RustHdcShellSession,
+};
 use hdc_rs::device::{TargetBootMode as RustTargetBootMode, TargetMode as RustTargetMode};
 use hdc_rs::file::FileTransferOptions as RustFileTransferOptions;
 use hdc_rs::forward::ForwardNode as RustForwardNode;
-use pyo3::exceptions::PyRuntimeError;
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::types::PyBytes;
+
+fn duration_from_secs_f64(timeout_secs: f64) -> PyResult<Duration> {
+    if !timeout_secs.is_finite() || timeout_secs < 0.0 {
+        return Err(PyValueError::new_err(
+            "timeout_secs must be a finite non-negative number",
+        ));
+    }
+    Ok(Duration::from_secs_f64(timeout_secs))
+}
+
+/// Timeout-free long-lived streaming HDC shell session.
+#[pyclass]
+struct HdcShellSession {
+    inner: RustHdcShellSession,
+}
+
+#[pymethods]
+impl HdcShellSession {
+    /// Server address this session is connected to.
+    #[getter]
+    fn address(&self) -> &str {
+        self.inner.address()
+    }
+
+    /// Device connect key bound during handshake, if any.
+    #[getter]
+    fn connect_key(&self) -> Option<&str> {
+        self.inner.connect_key()
+    }
+
+    /// Channel ID assigned by the HDC server.
+    #[getter]
+    fn channel_id(&self) -> u32 {
+        self.inner.channel_id()
+    }
+
+    /// Shell command passed when opening this session.
+    #[getter]
+    fn command(&self) -> &str {
+        self.inner.command()
+    }
+
+    /// Whether the session was opened in interactive PTY mode (`cmd == ""`).
+    #[getter]
+    fn is_interactive(&self) -> bool {
+        self.inner.is_interactive()
+    }
+
+    /// Whether the session has reached EOF or been closed/killed.
+    fn is_closed(&self) -> bool {
+        self.inner.is_closed()
+    }
+
+    /// Read the next raw binary payload chunk (`bytes`) or `None` at EOF/close.
+    ///
+    /// Releases the GIL while waiting and imposes zero idle read timeout.
+    fn read_chunk<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyBytes>>> {
+        let chunk = py
+            .allow_threads(|| self.inner.read_chunk())
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        Ok(chunk.map(|data| PyBytes::new(py, &data)))
+    }
+
+    /// Alias for `read_chunk()`.
+    fn next_chunk<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyBytes>>> {
+        self.read_chunk(py)
+    }
+
+    /// Read the next decoded UTF-8 text chunk (`str`) or `None` at EOF/close.
+    ///
+    /// Releases the GIL while waiting and imposes zero idle read timeout.
+    fn read_text_chunk(&self, py: Python<'_>) -> PyResult<Option<String>> {
+        py.allow_threads(|| self.inner.read_text_chunk())
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+
+    /// Read the next decoded UTF-8 line (`str`, trailing `\n`/`\r\n` stripped)
+    /// or `None` at EOF/close.
+    ///
+    /// Releases the GIL while waiting and imposes zero idle read timeout.
+    fn next_line(&self, py: Python<'_>) -> PyResult<Option<String>> {
+        py.allow_threads(|| self.inner.next_line())
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+
+    /// Write raw stdin bytes to the remote shell channel.
+    fn write_stdin(&self, py: Python<'_>, data: &[u8]) -> PyResult<()> {
+        let owned = data.to_vec();
+        py.allow_threads(|| self.inner.write_stdin(&owned))
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+
+    /// Gracefully close the shell session and unblock any active reader thread.
+    fn close(&self, py: Python<'_>) -> PyResult<()> {
+        py.allow_threads(|| self.inner.close())
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+
+    /// Forcefully terminate the shell session and unblock any active reader thread.
+    fn kill(&self, py: Python<'_>) -> PyResult<()> {
+        py.allow_threads(|| self.inner.kill())
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+
+    fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __exit__(
+        &self,
+        py: Python<'_>,
+        _exc_type: Option<&Bound<'_, PyAny>>,
+        _exc_val: Option<&Bound<'_, PyAny>>,
+        _exc_tb: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<bool> {
+        self.close(py)?;
+        Ok(false)
+    }
+}
+
+/// Probe `addr` for a running host HDC server; if unreachable, start it using
+/// `hdc_bin` (or `"hdc"` in `PATH`) and poll until ready.
+#[pyfunction]
+#[pyo3(signature = (hdc_bin=None, addr="127.0.0.1:8710", timeout_secs=None))]
+fn ensure_server_running(
+    py: Python<'_>,
+    hdc_bin: Option<&str>,
+    addr: &str,
+    timeout_secs: Option<f64>,
+) -> PyResult<()> {
+    let socket_addr: SocketAddr = addr.parse().map_err(|e| {
+        PyValueError::new_err(format!("invalid server socket address '{addr}': {e}"))
+    })?;
+    let bin_path = hdc_bin.map(PathBuf::from);
+    let timeout = match timeout_secs {
+        Some(secs) => Some(duration_from_secs_f64(secs)?),
+        None => None,
+    };
+
+    py.allow_threads(|| match timeout {
+        Some(t) => rust_ensure_server_running_with_timeout(bin_path.as_deref(), socket_addr, t),
+        None => rust_ensure_server_running(bin_path.as_deref(), socket_addr),
+    })
+    .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+}
 
 /// Python wrapper for HDC client
 #[pyclass]
@@ -176,6 +330,7 @@ impl HdcClient {
     ///
     /// Args:
     ///     command: Shell command to execute
+    ///     timeout_secs: Optional total timeout in seconds (default: 30s)
     ///
     /// Returns:
     ///     Command output as string
@@ -183,10 +338,58 @@ impl HdcClient {
     /// Example:
     ///     >>> output = client.shell("ls -l /data")
     ///     >>> print(output)
-    fn shell(&mut self, command: &str) -> PyResult<String> {
-        self.inner
-            .shell(command)
+    #[pyo3(signature = (command, timeout_secs=None))]
+    fn shell(
+        &mut self,
+        py: Python<'_>,
+        command: &str,
+        timeout_secs: Option<f64>,
+    ) -> PyResult<String> {
+        let timeout = match timeout_secs {
+            Some(secs) => Some(duration_from_secs_f64(secs)?),
+            None => None,
+        };
+        py.allow_threads(|| match timeout {
+            Some(t) => self.inner.shell_with_timeout(command, t),
+            None => self.inner.shell(command),
+        })
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+
+    /// Execute a shell command on the device with an explicit total timeout in seconds.
+    fn shell_with_timeout(
+        &mut self,
+        py: Python<'_>,
+        command: &str,
+        timeout_secs: f64,
+    ) -> PyResult<String> {
+        let timeout = duration_from_secs_f64(timeout_secs)?;
+        py.allow_threads(|| self.inner.shell_with_timeout(command, timeout))
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+
+    /// Spawn an independent, timeout-free streaming shell session targeting this
+    /// client's server address and selected device.
+    fn spawn_shell(&self, py: Python<'_>, command: &str) -> PyResult<HdcShellSession> {
+        let inner = py
+            .allow_threads(|| self.inner.spawn_shell(command))
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        Ok(HdcShellSession { inner })
+    }
+
+    /// Open a standalone, timeout-free streaming shell session without an existing client.
+    #[staticmethod]
+    #[pyo3(signature = (addr, connect_key, command))]
+    fn open_shell_stream(
+        py: Python<'_>,
+        addr: &str,
+        connect_key: Option<&str>,
+        command: &str,
+    ) -> PyResult<HdcShellSession> {
+        let inner = py
+            .allow_threads(|| RustHdcClient::open_shell_stream(addr, connect_key, command))
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        Ok(HdcShellSession { inner })
     }
 
     /// Send a file to device
@@ -607,5 +810,7 @@ impl HdcClient {
 #[pymodule]
 fn hdc_rs_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<HdcClient>()?;
+    m.add_class::<HdcShellSession>()?;
+    m.add_function(wrap_pyfunction!(ensure_server_running, m)?)?;
     Ok(())
 }

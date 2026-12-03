@@ -1265,14 +1265,13 @@ async fn real_device_file_roundtrip_compressed_and_spaced_paths() {
                 Default::default(),
             )
             .await;
-        match bad_res {
-            Ok(msg) => assert!(
+        if let Ok(msg) = bad_res {
+            assert!(
                 msg.starts_with("[Fail]"),
                 "expected [Fail] response for non-existent file, got: {}",
                 msg
-            ),
-            Err(_) => {} // Also acceptable if client rejects
-        }
+            );
+        } // Err(_) is also acceptable if client rejects
     });
 
     let body_result = body.await;
@@ -2383,7 +2382,7 @@ async fn real_device_jpid_and_track_jpid() {
         // track_jpid()
         let mut track_client = cfg.try_connected_client().await?;
         let called = AtomicUsize::new(0);
-        let track_res = tokio::time::timeout(
+        tokio::time::timeout(
             Duration::from_secs(10),
             track_client.track_jpid(false, false, |_line| {
                 called.fetch_add(1, Ordering::SeqCst);
@@ -2393,7 +2392,6 @@ async fn real_device_jpid_and_track_jpid() {
         .await
         .map_err(|_| "track_jpid did not terminate within timeout".to_string())?
         .map_err(|e| format!("track_jpid failed: {e}"))?;
-        let _ = track_res;
         if called.load(Ordering::SeqCst) != 1 {
             return Err(format!(
                 "track_jpid callback must be called exactly once; got {}",

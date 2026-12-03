@@ -27,7 +27,7 @@ device, so CI results do not claim hardware validation.
 | `tmode usb` | `HdcClient::tmode(TargetMode::Usb)` | `blocking::HdcClient::tmode` | `HdcClient.tmode_usb` | Command builder unit | Yes | High |
 | `tmode port [port]` | `HdcClient::tmode(TargetMode::Port)` | `blocking::HdcClient::tmode` | `HdcClient.tmode_port` | Command builder unit | Yes | High |
 | `tmode port close` | `HdcClient::tmode(TargetMode::PortClose)` | `blocking::HdcClient::tmode` | `HdcClient.tmode_port_close` | Command builder unit | Yes | High |
-| `shell <command>` | `HdcClient::shell` | `blocking::HdcClient::shell` | `HdcClient.shell` | Ignored integration | Yes | High |
+| `shell [command]` | `HdcClient::shell`, `shell_with_timeout`, `spawn_shell`, `open_shell_stream` (`HdcShellSession`) | `blocking::HdcClient::shell`, `shell_with_timeout`, `spawn_shell`, `open_shell_stream` (`blocking::HdcShellSession`) | `HdcClient.shell`, `shell_with_timeout`, `spawn_shell`, `open_shell_stream` (`HdcShellSession`) | Protocol regression, ignored integration | Yes | High |
 | `hilog [args]` | `HdcClient::hilog`, `hilog_stream` | `blocking::HdcClient::hilog`, `hilog_stream` | `HdcClient.hilog`, `hilog_stream` | Doc compile | Yes | High |
 | `jpid` | `HdcClient::jpid` | `blocking::HdcClient::jpid` | `HdcClient.jpid` | Parser unit, ignored integration | Yes | High |
 | `track-jpid [-a|-p]` | `HdcClient::track_jpid` | `blocking::HdcClient::track_jpid` | `HdcClient.track_jpid` | Compile | Yes | High |
@@ -39,7 +39,8 @@ device, so CI results do not claim hardware validation.
 | `rport remote local` | `HdcClient::rport` | `blocking::HdcClient::rport` | `HdcClient.rport` | Forward unit | Usually | High |
 | `install` | `HdcClient::install` | `blocking::HdcClient::install` | `HdcClient.install` | Options unit, doc compile | Yes | High |
 | `uninstall` | `HdcClient::uninstall` | `blocking::HdcClient::uninstall` | `HdcClient.uninstall` | Options unit, ignored integration | Yes | High |
-| `start`, `kill`, `keygen` | Not exposed | Not exposed | Not exposed | Not covered | No | Conditional |
+| `start` | `ensure_server_running`, `ensure_server_running_with_timeout` | `blocking::ensure_server_running`, `ensure_server_running_with_timeout` | `ensure_server_running` | Unit and mock server integration | No | High |
+| `kill`, `keygen` | Not exposed | Not exposed | Not exposed | Not covered | No | Conditional |
 | `update`, `flash`, `erase`, `format` | Not exposed | Not exposed | Not exposed | Not covered | Yes | Conditional |
 | `alive`, `spawn-sub`, `killall-sub` | Not exposed | Not exposed | Not exposed | Not covered | No | Low |
 

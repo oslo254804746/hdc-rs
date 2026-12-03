@@ -2,7 +2,7 @@
 
 这是 hdc-rs 的 Python 绑定，提供了 HarmonyOS Device Connector (HDC) 客户端的 Python 接口。
 
-当前版本：0.2.0
+当前版本：0.2.1
 
 ## 安装
 

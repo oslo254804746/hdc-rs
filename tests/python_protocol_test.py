@@ -126,6 +126,25 @@ class WheelProtocolTests(unittest.TestCase):
                 HdcClient(address).uninstall("com.example.disposable"), "Success"
             )
 
+    def test_ensure_server_running_and_open_shell_stream_context(self):
+        from hdc_rs_py import HdcClient, ensure_server_running
+
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            addr = f"127.0.0.1:{listener.getsockname()[1]}"
+            ensure_server_running(None, addr, timeout_secs=1.0)
+
+        with mock_server(
+            b"shell printf test", [b"line-1\r\r\nline-\xe4\xb8", b"\xad\n"]
+        ) as address:
+            with HdcClient.open_shell_stream(address, None, "printf test") as sess:
+                self.assertFalse(sess.is_interactive)
+                self.assertEqual(sess.next_line(), "line-1")
+                self.assertEqual(sess.next_line(), "line-中")
+                self.assertIsNone(sess.next_line())
+            self.assertTrue(sess.is_closed())
+
 
 if __name__ == "__main__":
     unittest.main()

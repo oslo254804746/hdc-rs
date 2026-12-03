@@ -57,12 +57,17 @@
 //! For synchronous contexts or FFI bindings (e.g., PyO3), use the blocking module:
 //!
 //! ```no_run
+//! # #[cfg(feature = "blocking")]
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! use hdc_rs::blocking::HdcClient;
 //!
 //! let mut client = HdcClient::connect("127.0.0.1:8710")?;
 //! let devices = client.list_targets()?;
 //! println!("Devices: {:?}", devices);
-//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! # Ok(())
+//! # }
+//! # #[cfg(not(feature = "blocking"))]
+//! # fn main() {}
 //! ```
 //!
 //! ## Examples
@@ -88,6 +93,8 @@ pub mod error;
 pub mod file;
 pub mod forward;
 pub mod protocol;
+pub mod server;
+pub mod shell;
 
 pub use app::{InstallOptions, UninstallOptions};
 pub use client::HdcClient;
@@ -95,3 +102,5 @@ pub use device::{TargetBootMode, TargetMode};
 pub use error::{HdcError, Result};
 pub use file::{FileTransferDirection, FileTransferOptions};
 pub use forward::{ForwardNode, ForwardTask};
+pub use server::{ensure_server_running, ensure_server_running_with_timeout};
+pub use shell::{HdcShellKillHandle, HdcShellSession};

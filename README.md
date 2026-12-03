@@ -6,7 +6,7 @@
 [![Rust Version](https://img.shields.io/badge/rust-1.71%2B-orange.svg)](https://www.rust-lang.org)
 [![Rust Validation](https://github.com/oslo254804746/hdc-rs/actions/workflows/rust-validation.yml/badge.svg?branch=master)](https://github.com/oslo254804746/hdc-rs/actions/workflows/rust-validation.yml)
 
-**Release:** 0.2.0 · **Status:** Beta
+**Release:** 0.2.1 · **Status:** Beta
 
 A pure Rust implementation of the **HarmonyOS Device Connector (HDC)** client library, providing both async and blocking APIs for interacting with HarmonyOS/OpenHarmony devices.
 
@@ -940,13 +940,13 @@ Typical performance on a modern system:
 
 ## 🗺️ Roadmap
 
-### Current Status (v0.2.0)
+### Current Status (v0.2.1)
 
-- ✅ TCP connection management
+- ✅ TCP connection management & host server auto-start (`ensure_server_running`)
 - ✅ Async/await API
 - ✅ Blocking API for FFI
 - ✅ Device management (list, connect, monitor)
-- ✅ Shell command execution
+- ✅ Shell command execution (`shell`, `shell_with_timeout`) & long-lived streaming sessions (`HdcShellSession`)
 - ✅ File transfer (send/recv)
 - ✅ Port forwarding (TCP, Unix sockets, JDWP, Ark)
 - ✅ App management (install/uninstall)
@@ -1044,7 +1044,7 @@ You may choose either license for your use.
 ![License](https://img.shields.io/badge/license-MIT%2FApache--2.0-blue.svg)
 ![Rust Version](https://img.shields.io/badge/rust-1.71%2B-orange.svg)
 
-**Version:** 0.2.0
+**Version:** 0.2.1
 **Status:** Active Development
 **Stability:** Beta
 

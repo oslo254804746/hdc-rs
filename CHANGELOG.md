@@ -1,5 +1,34 @@
 # Changelog
 
+## [0.2.1] - 2026-12-03
+
+### Added
+
+- Added timeout-free long-lived streaming shell sessions (`HdcShellSession` and
+  `HdcShellKillHandle`) across async Rust, `blocking`, and `hdc-rs-py`, via
+  `HdcClient::spawn_shell` and `HdcClient::open_shell_stream` / `HdcShellSession::open`.
+  Sessions open an independent TCP connection and channel handshake so they never
+  block, consume, or invalidate the control client, support cancel-safe binary/UTF-8/line
+  reads with zero idle timeout, and support concurrent `write_stdin`, `close`, and `kill`.
+- Added host HDC server health check and auto-start helpers
+  (`ensure_server_running` and `ensure_server_running_with_timeout`) across async
+  Rust, `blocking`, and `hdc-rs-py`, with per-address cold-start deduplication
+  and structured `HdcError::ServerStartFailed` / `HdcError::ServerStartTimeout`
+  variants.
+- Added `HdcClient::shell_with_timeout` (and `timeout_secs` support in Python
+  `HdcClient.shell` / `shell_with_timeout`) plus `address()` and `connect_key()`
+  accessors.
+
+### Changed
+
+- `HdcClient::shell` now enforces a 30-second total command timeout by default
+  (instead of a 5-second per-frame timeout), automatically retries transient
+  `[Fail][E000004]` channel-establishing responses within the timeout budget, and
+  self-heals by reconnecting to the remembered `connect_key` on subsequent calls
+  after an error or timeout.
+- Registered all blocking examples with `required-features = ["blocking"]` in
+  `hdc-rs/Cargo.toml`.
+
 ## [0.2.0] - 2026-08-28
 
 ### Added
@@ -47,4 +76,5 @@
 - Reverse forwarding list/removal uses the unified `fport ls` and `fport rm`
   commands; dedicated reverse list/removal APIs are not included.
 
+[0.2.1]: https://github.com/oslo254804746/hdc-rs/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/oslo254804746/hdc-rs/compare/v0.1.2...v0.2.0

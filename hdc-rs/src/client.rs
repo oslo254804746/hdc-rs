@@ -7,9 +7,17 @@ use tracing::{debug, info, warn};
 
 use crate::error::{HdcError, Result};
 use crate::protocol::{ChannelHandShake, HdcCommand, PacketCodec};
+pub use crate::shell::{HdcShellKillHandle, HdcShellSession};
 
 /// Default connection timeout
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_TIMEOUT: Duration = DEFAULT_CONNECT_TIMEOUT;
+/// Default timeout for short-lived `shell()` commands
+const DEFAULT_SHELL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Upstream `HdcServer` error prefix emitted right after cold start while the
+/// USB/daemon session handshake is still completing (`E000004`).
+const TRANSIENT_CHANNEL_ESTABLISHING_PREFIX: &str = "[Fail][E000004]";
+const CHANNEL_ESTABLISHING_RETRY_DELAY: Duration = Duration::from_millis(100);
 const HILOG_CAPTURE_DURATION: Duration = Duration::from_secs(2);
 const HILOG_FRAME_TIMEOUT: Duration = Duration::from_millis(500);
 
@@ -53,17 +61,24 @@ fn decode_response_frame(data: Vec<u8>) -> ResponseFrame {
 /// returning so valid text after a bad byte is delivered without waiting for
 /// another packet.
 #[derive(Default)]
-struct Utf8StreamDecoder {
+pub(crate) struct Utf8StreamDecoder {
     pending: Vec<u8>,
 }
 
 impl Utf8StreamDecoder {
-    fn push<F>(&mut self, data: &[u8], callback: &mut F) -> bool
+    pub(crate) fn push<F>(&mut self, data: &[u8], callback: &mut F) -> bool
     where
         F: FnMut(&str) -> bool,
     {
         self.pending.extend_from_slice(data);
         self.emit_complete(callback)
+    }
+
+    pub(crate) fn push_to_string(&mut self, data: &[u8], out: &mut String) {
+        let _ = self.push(data, &mut |chunk| {
+            out.push_str(chunk);
+            true
+        });
     }
 
     fn emit_complete<F>(&mut self, callback: &mut F) -> bool
@@ -88,10 +103,10 @@ impl Utf8StreamDecoder {
             let valid_up_to = error.valid_up_to();
             if valid_up_to > 0 {
                 // `valid_up_to` is guaranteed to end on a UTF-8 boundary.
-                let valid = std::str::from_utf8(&remaining[..valid_up_to])
-                    .expect("valid UTF-8 prefix reported by from_utf8");
-                if !callback(valid) {
-                    return false;
+                if let Ok(valid) = std::str::from_utf8(&remaining[..valid_up_to]) {
+                    if !callback(valid) {
+                        return false;
+                    }
                 }
                 consumed += valid_up_to;
                 continue;
@@ -116,7 +131,7 @@ impl Utf8StreamDecoder {
         }
     }
 
-    fn finish<F>(&mut self, callback: &mut F) -> bool
+    pub(crate) fn finish<F>(&mut self, callback: &mut F) -> bool
     where
         F: FnMut(&str) -> bool,
     {
@@ -129,6 +144,88 @@ impl Utf8StreamDecoder {
         self.pending.clear();
         keep_going
     }
+
+    pub(crate) fn finish_to_string(&mut self, out: &mut String) {
+        let _ = self.finish(&mut |chunk| {
+            out.push_str(chunk);
+            true
+        });
+    }
+}
+
+async fn perform_handshake_on_stream(
+    stream: &mut TcpStream,
+    codec: &mut PacketCodec,
+    connect_key: Option<&str>,
+) -> Result<u32> {
+    info!("Starting channel handshake");
+
+    // Step 1: Read handshake from server
+    let handshake_data = timeout(DEFAULT_TIMEOUT, codec.read_packet(stream))
+        .await
+        .map_err(|_| HdcError::Timeout)??;
+    let received_size = handshake_data.len();
+    debug!("Received handshake data: {} bytes", received_size);
+
+    let mut handshake = ChannelHandShake::from_bytes(&handshake_data)?;
+
+    // Step 2: Verify banner
+    handshake.verify_banner()?;
+    info!("Banner verified: {:?}", &handshake.banner[..8]);
+
+    // Step 3: Extract channel ID
+    let channel_id = handshake.get_channel_id();
+    info!("Assigned channel ID: {}", channel_id);
+
+    // Step 4: Check features
+    let is_stable = handshake.is_stable_buf();
+    debug!("Server stable buffer mode: {}", is_stable);
+
+    // Step 5: Set connect key and send response
+    if let Some(key) = connect_key {
+        handshake.set_connect_key(key);
+        info!("Using connect key: {}", key);
+    } else {
+        // Empty connect key for initial connection
+        handshake.set_connect_key("");
+    }
+
+    // Send handshake response with same format as received
+    // If server sent 44 bytes (without version), respond with 44 bytes
+    // If server sent 108 bytes (with version), respond with 108 bytes
+    let response = if received_size >= ChannelHandShake::SIZE {
+        debug!("Sending full handshake response (108 bytes)");
+        handshake.to_bytes()
+    } else {
+        debug!("Sending handshake response without version (44 bytes)");
+        handshake.to_bytes_without_version()
+    };
+
+    timeout(DEFAULT_TIMEOUT, codec.write_packet(stream, &response))
+        .await
+        .map_err(|_| HdcError::Timeout)??;
+
+    info!("Channel handshake completed successfully");
+
+    Ok(channel_id)
+}
+
+pub(crate) async fn connect_and_handshake(
+    address: &str,
+    connect_key: Option<&str>,
+) -> Result<(TcpStream, u32)> {
+    info!("Connecting to HDC server at {}", address);
+
+    let mut stream = timeout(DEFAULT_TIMEOUT, TcpStream::connect(address))
+        .await
+        .map_err(|_| HdcError::Timeout)?
+        .map_err(HdcError::Io)?;
+
+    info!("Connected to HDC server");
+
+    let mut codec = PacketCodec::new();
+    let channel_id = perform_handshake_on_stream(&mut stream, &mut codec, connect_key).await?;
+    Ok((stream, channel_id))
 }
 
 /// HDC client for communicating with HDC server
@@ -188,55 +285,23 @@ impl HdcClient {
     /// Perform channel handshake with server
     async fn perform_handshake(&mut self, connect_key: Option<&str>) -> Result<()> {
         let stream = self.stream.as_mut().ok_or(HdcError::NotConnected)?;
-
-        info!("Starting channel handshake");
-
-        // Step 1: Read handshake from server
-        let handshake_data = self.codec.read_packet(stream).await?;
-        let received_size = handshake_data.len();
-        debug!("Received handshake data: {} bytes", received_size);
-
-        let mut handshake = ChannelHandShake::from_bytes(&handshake_data)?;
-
-        // Step 2: Verify banner
-        handshake.verify_banner()?;
-        info!("Banner verified: {:?}", &handshake.banner[..8]);
-
-        // Step 3: Extract channel ID
-        self.channel_id = handshake.get_channel_id();
-        info!("Assigned channel ID: {}", self.channel_id);
-
-        // Step 4: Check features
-        let is_stable = handshake.is_stable_buf();
-        debug!("Server stable buffer mode: {}", is_stable);
-
-        // Step 5: Set connect key and send response
+        let channel_id = perform_handshake_on_stream(stream, &mut self.codec, connect_key).await?;
+        self.channel_id = channel_id;
         if let Some(key) = connect_key {
-            handshake.set_connect_key(key);
             self.connect_key = Some(key.to_string());
-            info!("Using connect key: {}", key);
-        } else {
-            // Empty connect key for initial connection
-            handshake.set_connect_key("");
         }
-
-        // Send handshake response with same format as received
-        // If server sent 44 bytes (without version), respond with 44 bytes
-        // If server sent 108 bytes (with version), respond with 108 bytes
-        let response = if received_size >= ChannelHandShake::SIZE {
-            debug!("Sending full handshake response (108 bytes)");
-            handshake.to_bytes()
-        } else {
-            debug!("Sending handshake response without version (44 bytes)");
-            handshake.to_bytes_without_version()
-        };
-
-        self.codec.write_packet(stream, &response).await?;
-
         self.handshake_ok = true;
-        info!("Channel handshake completed successfully");
-
         Ok(())
+    }
+
+    /// Get the configured HDC server address
+    pub fn address(&self) -> &str {
+        &self.address
+    }
+
+    /// Get the currently selected device connect key, if any
+    pub fn connect_key(&self) -> Option<&str> {
+        self.connect_key.as_deref()
     }
 
     /// Get the channel ID
@@ -280,7 +345,7 @@ impl HdcClient {
             return Err(HdcError::NotConnected);
         }
 
-        let stream = self.stream.as_mut().unwrap();
+        let stream = self.stream.as_mut().ok_or(HdcError::NotConnected)?;
         let data = self.codec.read_packet(stream).await?;
 
         Ok(data)
@@ -293,18 +358,17 @@ impl HdcClient {
     /// Read raw response frames until the transport reaches EOF.
     ///
     /// Empty frames are ignored. A clean transport close ends the read
-    /// normally; framing errors (including a truncated packet), other I/O
-    /// errors, and timeouts are returned to the caller, which must invalidate
-    /// the channel before returning to its user.
-    async fn read_raw_until_eof(&mut self, frame_timeout: Duration) -> Result<Vec<u8>> {
+    /// normally; framing errors (including a truncated packet) and other I/O
+    /// errors are returned to the caller, which must invalidate the channel
+    /// before returning to its user.
+    async fn read_raw_until_eof(&mut self) -> Result<Vec<u8>> {
         let mut output = Vec::new();
 
         loop {
-            match timeout(frame_timeout, self.read_response()).await {
-                Ok(Ok(data)) => output.extend_from_slice(&data),
-                Ok(Err(HdcError::ConnectionClosed)) => break,
-                Ok(Err(error)) => return Err(error),
-                Err(_) => return Err(HdcError::Timeout),
+            match self.read_response().await {
+                Ok(data) => output.extend_from_slice(&data),
+                Err(HdcError::ConnectionClosed) => break,
+                Err(error) => return Err(error),
             }
         }
 
@@ -365,17 +429,27 @@ impl HdcClient {
         }
     }
 
-    /// Execute a shell command and return output
+    /// Execute a shell command with an explicit total timeout and return output.
     ///
     /// If a device has been selected via `connect_device()`, the command will be
     /// executed on that device (the device ID is set in the channel's connectKey
     /// during handshake). Otherwise, HDC server will return an error asking
     /// to specify a device.
     ///
-    /// Note: Each shell command uses up the current channel. After execution,
-    /// the connection is automatically re-established if a device was connected.
-    pub async fn shell(&mut self, cmd: &str) -> Result<String> {
-        info!("Executing shell command: {}", cmd);
+    /// Note: Each shell command uses up the current channel. After successful
+    /// execution, the connection is automatically re-established if a device was
+    /// connected. On error or timeout, the consumed channel is invalidated immediately,
+    /// and a subsequent `shell` / `shell_with_timeout` call on the same client
+    /// will automatically reconnect to the remembered `connect_key`.
+    pub async fn shell_with_timeout(&mut self, cmd: &str, cmd_timeout: Duration) -> Result<String> {
+        info!(
+            "Executing shell command (timeout={:?}): {}",
+            cmd_timeout, cmd
+        );
+
+        if !self.is_connected() && self.connect_key.is_none() {
+            return Err(HdcError::NotConnected);
+        }
 
         // Save the current connect key before executing
         let device_id = self.connect_key.clone();
@@ -384,14 +458,44 @@ impl HdcClient {
         // Device targeting is done via the connectKey in handshake, not via -t parameter
         let full_cmd = format!("shell {}", cmd);
 
-        let result: Result<String> = async {
-            self.send_command(&full_cmd).await?;
+        let result: Result<String> = match timeout(cmd_timeout, async {
+            loop {
+                if !self.is_connected() {
+                    if let Some(ref device) = device_id {
+                        debug!("Reconnecting to device {} before shell command", device);
+                        self.connect_device(device).await?;
+                    } else {
+                        return Err(HdcError::NotConnected);
+                    }
+                }
 
-            let data = self.read_raw_until_eof(Duration::from_secs(5)).await?;
-            debug!("Shell response: {} bytes", data.len());
-            Ok(String::from_utf8_lossy(&data).to_string())
-        }
-        .await;
+                self.send_command(&full_cmd).await?;
+
+                let data = self.read_raw_until_eof().await?;
+                debug!("Shell response: {} bytes", data.len());
+                let text = String::from_utf8_lossy(&data).to_string();
+
+                if device_id.is_some()
+                    && text
+                        .trim_start()
+                        .starts_with(TRANSIENT_CHANNEL_ESTABLISHING_PREFIX)
+                {
+                    debug!(
+                        "Device session still establishing (E000004); retrying within timeout budget"
+                    );
+                    self.invalidate_connection();
+                    tokio::time::sleep(CHANNEL_ESTABLISHING_RETRY_DELAY).await;
+                    continue;
+                }
+
+                return Ok(text);
+            }
+        })
+        .await
+        {
+            Ok(inner) => inner,
+            Err(_) => Err(HdcError::Timeout),
+        };
 
         self.invalidate_connection();
         let output = result?;
@@ -406,6 +510,38 @@ impl HdcClient {
         }
 
         Ok(output)
+    }
+
+    /// Execute a shell command and return output using the default 30-second timeout.
+    ///
+    /// If a device has been selected via `connect_device()`, the command will be
+    /// executed on that device (the device ID is set in the channel's connectKey
+    /// during handshake). Otherwise, HDC server will return an error asking
+    /// to specify a device.
+    ///
+    /// Note: Each shell command uses up the current channel. After execution,
+    /// the connection is automatically re-established if a device was connected.
+    pub async fn shell(&mut self, cmd: &str) -> Result<String> {
+        self.shell_with_timeout(cmd, DEFAULT_SHELL_TIMEOUT).await
+    }
+
+    /// Spawn a timeout-free long-lived streaming shell session targeting this
+    /// client's server address and selected device (`connect_key`).
+    ///
+    /// Opens an **independent** TCP connection and HDC channel handshake so it
+    /// never blocks, consumes, or invalidates this control client's connection.
+    pub async fn spawn_shell(&self, cmd: &str) -> Result<HdcShellSession> {
+        HdcShellSession::open(self.address.clone(), self.connect_key.as_deref(), cmd).await
+    }
+
+    /// Open a standalone, timeout-free long-lived streaming shell session
+    /// without requiring an existing [`HdcClient`].
+    pub async fn open_shell_stream(
+        addr: impl Into<String>,
+        connect_key: Option<&str>,
+        cmd: &str,
+    ) -> Result<HdcShellSession> {
+        HdcShellSession::open(addr, connect_key, cmd).await
     }
 
     /// List connected devices/targets.
@@ -1765,10 +1901,7 @@ mod tests {
             .hilog_capture("hilog", Duration::from_secs(1), Duration::from_millis(100))
             .await;
         client.invalidate_connection();
-        assert!(
-            matches!(&result, Ok(_)),
-            "unexpected half-frame result: {result:?}"
-        );
+        assert!(result.is_ok(), "unexpected half-frame result: {result:?}");
         assert_eq!(result.as_ref().unwrap(), "first");
         assert!(!client.is_connected());
         assert!(matches!(

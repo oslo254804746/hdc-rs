@@ -14,15 +14,209 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::AsyncWriteExt;
+use tokio::net::tcp::OwnedWriteHalf;
+use tokio::sync::Mutex;
+
 use crate::{app::InstallOptions, app::UninstallOptions, file::FileTransferOptions, Result};
+
+/// Ensure that a host HDC server is reachable at `addr`, starting it if needed.
+///
+/// Blocking wrapper around [`crate::ensure_server_running`].
+pub fn ensure_server_running(hdc_bin: Option<&Path>, addr: SocketAddr) -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(crate::HdcError::Io)?;
+    runtime.block_on(crate::ensure_server_running(hdc_bin, addr))
+}
+
+/// Ensure that a host HDC server is reachable at `addr` with an explicit startup
+/// wait timeout.
+///
+/// Blocking wrapper around [`crate::ensure_server_running_with_timeout`].
+pub fn ensure_server_running_with_timeout(
+    hdc_bin: Option<&Path>,
+    addr: SocketAddr,
+    startup_timeout: Duration,
+) -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(crate::HdcError::Io)?;
+    runtime.block_on(crate::ensure_server_running_with_timeout(
+        hdc_bin,
+        addr,
+        startup_timeout,
+    ))
+}
+
+/// Blocking (synchronous) timeout-free streaming HDC shell session.
+///
+/// Wraps [`crate::HdcShellSession`] for synchronous Rust callers and FFI
+/// bindings such as PyO3. Supports calling `write_stdin`, `kill`, or `close`
+/// from one thread while another thread is blocked in `read_chunk`,
+/// `read_text_chunk`, or `next_line`.
+pub struct HdcShellSession {
+    inner: Arc<Mutex<crate::HdcShellSession>>,
+    writer: Arc<Mutex<Option<OwnedWriteHalf>>>,
+    kill_handle: crate::HdcShellKillHandle,
+    closed: Arc<AtomicBool>,
+    channel_id: u32,
+    address: String,
+    connect_key: Option<String>,
+    command: String,
+    interactive: bool,
+    runtime: Arc<tokio::runtime::Runtime>,
+}
+
+impl HdcShellSession {
+    fn from_async(runtime: Arc<tokio::runtime::Runtime>, session: crate::HdcShellSession) -> Self {
+        let writer = session.writer_handle();
+        let kill_handle = session.kill_handle();
+        let closed = session.closed_flag();
+        let channel_id = session.channel_id();
+        let address = session.address().to_string();
+        let connect_key = session.connect_key().map(str::to_string);
+        let command = session.command().to_string();
+        let interactive = session.is_interactive();
+
+        Self {
+            inner: Arc::new(Mutex::new(session)),
+            writer,
+            kill_handle,
+            closed,
+            channel_id,
+            address,
+            connect_key,
+            command,
+            interactive,
+            runtime,
+        }
+    }
+
+    /// Open a standalone streaming shell session without an existing client.
+    pub fn open(addr: &str, connect_key: Option<&str>, command: &str) -> Result<Self> {
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .map_err(crate::HdcError::Io)?,
+        );
+        let session = runtime.block_on(crate::HdcShellSession::open(addr, connect_key, command))?;
+        Ok(Self::from_async(runtime, session))
+    }
+
+    /// Server address this session connected to.
+    pub fn address(&self) -> &str {
+        &self.address
+    }
+
+    /// Target device connect key bound during handshake, if any.
+    pub fn connect_key(&self) -> Option<&str> {
+        self.connect_key.as_deref()
+    }
+
+    /// HDC channel ID assigned by the server for this session.
+    pub fn channel_id(&self) -> u32 {
+        self.channel_id
+    }
+
+    /// Original shell command string passed when opening this session.
+    pub fn command(&self) -> &str {
+        &self.command
+    }
+
+    /// Returns `true` if this session was opened in interactive PTY mode (`cmd == ""`).
+    pub fn is_interactive(&self) -> bool {
+        self.interactive
+    }
+
+    /// Returns `true` once the session has reached EOF, failed, or been closed/killed.
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    /// Read the next non-empty raw binary chunk with zero idle read timeout.
+    pub fn read_chunk(&self) -> Result<Option<Vec<u8>>> {
+        self.runtime
+            .block_on(async { self.inner.lock().await.read_chunk().await })
+    }
+
+    /// Alias for [`Self::read_chunk`].
+    pub fn next_chunk(&self) -> Result<Option<Vec<u8>>> {
+        self.read_chunk()
+    }
+
+    /// Read the next decoded UTF-8 text chunk with zero idle read timeout.
+    pub fn read_text_chunk(&self) -> Result<Option<String>> {
+        self.runtime
+            .block_on(async { self.inner.lock().await.read_text_chunk().await })
+    }
+
+    /// Read the next UTF-8 line with zero idle read timeout.
+    pub fn next_line(&self) -> Result<Option<String>> {
+        self.runtime
+            .block_on(async { self.inner.lock().await.next_line().await })
+    }
+
+    /// Write raw stdin bytes to the remote shell channel.
+    ///
+    /// Requires an interactive shell session opened with an empty command (`""`).
+    /// Safe to invoke concurrently while another thread is blocked reading output.
+    pub fn write_stdin(&self, data: &[u8]) -> Result<()> {
+        self.runtime.block_on(crate::shell::write_stdin_to_half(
+            &self.writer,
+            &self.closed,
+            self.interactive,
+            data,
+        ))
+    }
+
+    /// Gracefully close the shell session and unblock any active reader thread.
+    pub fn close(&self) -> Result<()> {
+        self.kill_handle.kill();
+        self.runtime.block_on(async {
+            if let Some(mut writer) = self.writer.lock().await.take() {
+                let _ = writer.shutdown().await;
+            }
+            self.inner.lock().await.close().await
+        })
+    }
+
+    /// Forcefully terminate the shell session and unblock any active reader thread.
+    pub fn kill(&self) -> Result<()> {
+        self.kill_handle.kill();
+        self.runtime.block_on(async {
+            if let Some(mut writer) = self.writer.lock().await.take() {
+                let _ = writer.shutdown().await;
+            }
+            self.inner.lock().await.kill().await
+        })
+    }
+}
+
+impl Drop for HdcShellSession {
+    fn drop(&mut self) {
+        self.kill_handle.kill();
+        if let Ok(mut guard) = self.writer.try_lock() {
+            drop(guard.take());
+        }
+    }
+}
 
 /// Blocking HDC client
 ///
 /// This is a synchronous wrapper around the async [`crate::HdcClient`].
 /// It creates a tokio runtime internally to execute async operations.
 pub struct HdcClient {
-    runtime: tokio::runtime::Runtime,
     inner: crate::HdcClient,
+    runtime: Arc<tokio::runtime::Runtime>,
 }
 
 impl HdcClient {
@@ -37,14 +231,26 @@ impl HdcClient {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn connect(addr: &str) -> Result<Self> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .map_err(crate::HdcError::Io)?;
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .map_err(crate::HdcError::Io)?,
+        );
 
         let inner = runtime.block_on(crate::HdcClient::connect(addr))?;
 
-        Ok(Self { runtime, inner })
+        Ok(Self { inner, runtime })
+    }
+
+    /// Get the configured HDC server address.
+    pub fn address(&self) -> &str {
+        self.inner.address()
+    }
+
+    /// Get the currently selected device connect key, if any.
+    pub fn connect_key(&self) -> Option<&str> {
+        self.inner.connect_key()
     }
 
     /// List all connected devices.
@@ -210,6 +416,34 @@ impl HdcClient {
     /// ```
     pub fn shell(&mut self, command: &str) -> Result<String> {
         self.runtime.block_on(self.inner.shell(command))
+    }
+
+    /// Execute a shell command on the device with an explicit total timeout.
+    pub fn shell_with_timeout(&mut self, command: &str, timeout: Duration) -> Result<String> {
+        self.runtime
+            .block_on(self.inner.shell_with_timeout(command, timeout))
+    }
+
+    /// Spawn an independent, timeout-free streaming shell session targeting this
+    /// client's server address and selected device (`connect_key`).
+    ///
+    /// Does not block, consume, or invalidate this control client's connection.
+    pub fn spawn_shell(&self, command: &str) -> Result<HdcShellSession> {
+        let session = self.runtime.block_on(self.inner.spawn_shell(command))?;
+        Ok(HdcShellSession::from_async(
+            Arc::clone(&self.runtime),
+            session,
+        ))
+    }
+
+    /// Open a standalone, timeout-free streaming shell session directly against
+    /// `addr` without needing an existing [`HdcClient`].
+    pub fn open_shell_stream(
+        addr: &str,
+        connect_key: Option<&str>,
+        command: &str,
+    ) -> Result<HdcShellSession> {
+        HdcShellSession::open(addr, connect_key, command)
     }
 
     /// Create a forward port mapping (local -> device)

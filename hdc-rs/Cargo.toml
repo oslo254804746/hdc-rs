@@ -38,6 +38,26 @@ name = "list_devices"
 path = "examples/list_devices.rs"
 required-features = []
 
+[[example]]
+name = "blocking_demo"
+path = "examples/blocking_demo.rs"
+required-features = ["blocking"]
+
+[[example]]
+name = "blocking_monitor"
+path = "examples/blocking_monitor.rs"
+required-features = ["blocking"]
+
+[[example]]
+name = "device_monitor_demo"
+path = "examples/device_monitor_demo.rs"
+required-features = ["blocking"]
+
+[[example]]
+name = "hilog_stream_demo"
+path = "examples/hilog_stream_demo.rs"
+required-features = ["blocking"]
+
 
 
 [package.metadata.docs.rs]
