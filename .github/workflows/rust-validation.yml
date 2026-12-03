@@ -47,7 +47,7 @@ jobs:
       - name: Install Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.x"
+          python-version: "3.13"
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -55,9 +55,11 @@ jobs:
       - name: Test workspace
         env:
           PYO3_PYTHON: python
+          PYO3_USE_ABI3_FORWARD_COMPATIBILITY: "1"
         run: cargo test --workspace --all-features
 
       - name: Clippy workspace
         env:
           PYO3_PYTHON: python
+          PYO3_USE_ABI3_FORWARD_COMPATIBILITY: "1"
         run: cargo clippy --workspace --all-features -- -D warnings

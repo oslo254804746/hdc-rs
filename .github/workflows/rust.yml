@@ -24,4 +24,10 @@ jobs:
       - name: Publish to Crates.io
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: cargo publish
+        run: |
+          pkg_ver="$(cargo pkgid | sed -E 's/.*[#@]//')"
+          if curl -fsSL -H "User-Agent: hdc-rs-ci" "https://crates.io/api/v1/crates/hdc-rs/${pkg_ver}" >/dev/null 2>&1; then
+            echo "hdc-rs ${pkg_ver} is already published on crates.io; skipping."
+          else
+            cargo publish
+          fi
